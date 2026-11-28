@@ -39,7 +39,7 @@ window.TicketsView = {
         <div><label>编码</label><input v-model="form.code" /></div>
         <div><label>策略簿</label>
           <select v-model="form.sleeve_id"><option value="">选择</option>
-            <option v-for="s in sleeves" :value="s.id">{{ s.code }}</option></select></div>
+            <option v-for="s in sleeves" :value="s.id" :disabled="s.status!=='active'">{{ s.code }}（{{ s.status }}）</option></select></div>
         <div><label>标的</label>
           <select v-model="form.instrument_id"><option value="">选择</option>
             <option v-for="i in instruments" :value="i.id">{{ i.symbol }}</option></select></div>
@@ -50,20 +50,26 @@ window.TicketsView = {
         <div><label>杠杆</label><input v-model="form.leverage" /></div>
       </div>
       <div class="row"><button class="btn" @click="submit">提交委托</button></div>
+      <div class="meta">冻结簿禁止新开委托：非 active 簿不可选，写口由服务端互锁拒写。</div>
       <div class="err" v-if="err">{{ err }}</div>
     </div>
     <div class="panel">
       <h3>委托列表</h3>
       <table>
-        <thead><tr><th>编码</th><th>簿</th><th>标的</th><th>方向</th><th>价格</th><th>数量</th><th>已成</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th>编码</th><th>簿</th><th>簿状态</th><th>标的</th><th>方向</th><th>价格</th><th>数量</th><th>已成</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="r in rows" :key="r.id">
-            <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
+            <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td>
+            <td><span class="tag" :class="r.sleeve_status==='active'?'ok':'warn'">{{ r.sleeve_status }}</span></td>
+            <td>{{ r.instrument_id }}</td>
             <td>{{ r.side }}</td><td>{{ r.price }}</td><td>{{ r.qty }}</td><td>{{ r.filled_qty }}</td>
             <td>{{ r.status }}</td>
             <td>
-              <button class="btn secondary" v-if="r.status==='open'||r.status==='partial'" @click="match(r.id)">撮合</button>
-              <button class="btn danger" v-if="r.status==='open'||r.status==='partial'" @click="cancel(r.id)">撤单</button>
+              <template v-if="r.sleeve_status==='active'">
+                <button class="btn secondary" v-if="r.status==='open'||r.status==='partial'" @click="match(r.id)">撮合</button>
+                <button class="btn danger" v-if="r.status==='open'||r.status==='partial'" @click="cancel(r.id)">撤单</button>
+              </template>
+              <span v-else class="meta">簿已冻结</span>
             </td>
           </tr>
         </tbody>

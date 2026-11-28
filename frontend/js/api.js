@@ -28,6 +28,7 @@ window.BasisAPI = (function () {
     instruments: () => req("/api/instruments"),
     sleeves: () => req("/api/sleeves"),
     sleeve: (id) => req("/api/sleeves/" + id),
+    freezeSleeve: (id) => req("/api/sleeves/" + id + "/freeze", { method: "POST" }),
     tickets: (q) => req("/api/tickets" + (q || "")),
     createTicket: (body) => req("/api/tickets", { method: "POST", body: JSON.stringify(body) }),
     cancelTicket: (id) => req("/api/tickets/" + id + "/cancel", { method: "POST" }),

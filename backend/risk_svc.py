@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,6 +10,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
+from locks import acquire_lock_guarded, release_lock
 from models import RISK_ACTIONS
 from policies import assert_writable_role
 
@@ -119,36 +121,47 @@ def approve_request(rid: int, user=Depends(require_roles("admin"))):
             raise HTTPException(409, "禁止自批")
         payload = json.loads(row["payload_json"] or "{}")
         now = time.time()
-        if row["action"] == "freeze_sleeve":
-            conn.execute("UPDATE sleeves SET status='frozen' WHERE id=?", (row["sleeve_id"],))
-        elif row["action"] == "unfreeze_sleeve":
-            conn.execute("UPDATE sleeves SET status='active' WHERE id=?", (row["sleeve_id"],))
-        elif row["action"] in ("raise_limit", "cut_limit"):
-            max_pos = float(payload.get("max_position", 0))
-            max_notional = float(payload.get("max_order_notional", 0))
-            inst = payload.get("instrument_id")
-            existing = conn.execute(
-                "SELECT * FROM risk_limits WHERE sleeve_id=? AND IFNULL(instrument_id,-1)=IFNULL(?, -1)",
-                (row["sleeve_id"], inst),
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE risk_limits SET max_position=?, max_order_notional=? WHERE id=?",
-                    (max_pos, max_notional, existing["id"]),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO risk_limits(sleeve_id,instrument_id,max_position,max_order_notional,status)"
-                    " VALUES(?,?,?,?,?)",
-                    (row["sleeve_id"], inst, max_pos, max_notional, "active"),
-                )
-        conn.execute(
-            "UPDATE risk_requests SET status='approved', approved_by=?, decided_at=? WHERE id=?",
-            (user["username"], now, rid),
-        )
-        audit(conn, user["username"], "approve", "risk_request", rid, row["code"])
-        conn.commit()
-        return {"ok": True, "status": "approved"}
+        # 冻结/解冻与委托写口同一互斥：簿级锁内改簿状态
+        holder = f"{user['username']}#{secrets.token_hex(4)}"
+        resource = f"sleeve:{row['sleeve_id']}"
+        locked = row["action"] in ("freeze_sleeve", "unfreeze_sleeve")
+        if locked:
+            acquire_lock_guarded(conn, resource, holder, f"risk:{row['action']}", user["username"])
+        try:
+            if row["action"] == "freeze_sleeve":
+                conn.execute("UPDATE sleeves SET status='frozen' WHERE id=?", (row["sleeve_id"],))
+            elif row["action"] == "unfreeze_sleeve":
+                conn.execute("UPDATE sleeves SET status='active' WHERE id=?", (row["sleeve_id"],))
+            elif row["action"] in ("raise_limit", "cut_limit"):
+                max_pos = float(payload.get("max_position", 0))
+                max_notional = float(payload.get("max_order_notional", 0))
+                inst = payload.get("instrument_id")
+                existing = conn.execute(
+                    "SELECT * FROM risk_limits WHERE sleeve_id=? AND IFNULL(instrument_id,-1)=IFNULL(?, -1)",
+                    (row["sleeve_id"], inst),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE risk_limits SET max_position=?, max_order_notional=? WHERE id=?",
+                        (max_pos, max_notional, existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO risk_limits(sleeve_id,instrument_id,max_position,max_order_notional,status)"
+                        " VALUES(?,?,?,?,?)",
+                        (row["sleeve_id"], inst, max_pos, max_notional, "active"),
+                    )
+            conn.execute(
+                "UPDATE risk_requests SET status='approved', approved_by=?, decided_at=? WHERE id=?",
+                (user["username"], now, rid),
+            )
+            audit(conn, user["username"], "approve", "risk_request", rid, row["code"])
+            conn.commit()
+            return {"ok": True, "status": "approved"}
+        finally:
+            if locked:
+                release_lock(conn, resource, holder)
+                conn.commit()
 
 
 @router.post("/requests/{rid}/reject")

@@ -1,6 +1,7 @@
 """纸面撮合与成交回写。"""
 from __future__ import annotations
 
+import secrets
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,7 +9,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from locks import acquire_lock, release_lock
+from locks import acquire_lock_guarded, release_lock
 from policies import (
     apply_fill_to_position,
     assert_writable_role,
@@ -18,6 +19,20 @@ from policies import (
 )
 
 router = APIRouter(prefix="/api/matcher", tags=["matcher"])
+
+
+def _reject_frozen_match(conn, username: str, sleeve, ticket) -> None:
+    """冻结禁撮拒写：跨表双写审计（拒写键 frz_order_match）后整笔拒撮。"""
+    audit(
+        conn,
+        username,
+        "reject",
+        "fill",
+        str(ticket["id"]),
+        f"frz_order_match:sleeve={sleeve['code']}:sid={sleeve['id']}:ticket={ticket['code']}",
+    )
+    conn.commit()
+    raise HTTPException(409, "策略簿已冻结")
 
 
 class MatchBody(BaseModel):
@@ -72,18 +87,26 @@ def _refresh_margin(conn, sleeve_id: int, leverage: float = 1.0) -> None:
 @router.post("/match")
 def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))):
     assert_writable_role(user["role"])
-    resource = f"ticket:{body.ticket_id}"
+    holder = f"{user['username']}#{secrets.token_hex(4)}"
     with connect() as conn:
-        acquire_lock(conn, resource, user["username"], "match")
+        head = conn.execute("SELECT * FROM tickets WHERE id=?", (body.ticket_id,)).fetchone()
+        if not head:
+            raise HTTPException(404, "委托不存在")
+        # 簿级互斥在先、票级锁在后，与冻结写口同一互斥源
+        sleeve_res = f"sleeve:{head['sleeve_id']}"
+        ticket_res = f"ticket:{body.ticket_id}"
+        acquired: list[str] = []
+        acquire_lock_guarded(conn, sleeve_res, holder, "frz_order_match", user["username"])
+        acquired.append(sleeve_res)
         try:
+            acquire_lock_guarded(conn, ticket_res, holder, "match", user["username"])
+            acquired.append(ticket_res)
             ticket = conn.execute("SELECT * FROM tickets WHERE id=?", (body.ticket_id,)).fetchone()
-            if not ticket:
-                raise HTTPException(404, "委托不存在")
             if ticket["status"] not in ("open", "partial"):
                 raise HTTPException(409, "委托不可撮合")
             sleeve = conn.execute("SELECT * FROM sleeves WHERE id=?", (ticket["sleeve_id"],)).fetchone()
             if sleeve["status"] != "active":
-                raise HTTPException(409, "策略簿已冻结")
+                _reject_frozen_match(conn, user["username"], sleeve, ticket)
             # 结算封批锁定期间禁止撮合
             locked = conn.execute(
                 "SELECT 1 FROM settle_batches WHERE status='locked' AND official=0"
@@ -110,6 +133,12 @@ def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))
                     raise HTTPException(409, "卖单成交价低于限价")
             px = round_px(px, inst["tick_size"])
             fee = abs(px * fill_qty) * body.fee_bps / 10000.0
+            # 仓证同源：成交写入前同连接复核簿状态，影子冻结簿单不得假绿成交
+            again = conn.execute(
+                "SELECT status FROM sleeves WHERE id=?", (ticket["sleeve_id"],)
+            ).fetchone()
+            if again["status"] != "active":
+                _reject_frozen_match(conn, user["username"], sleeve, ticket)
             code = _next_fill_code(conn)
             now = time.time()
             cur = conn.execute(
@@ -165,7 +194,8 @@ def match_ticket(body: MatchBody, user=Depends(require_roles("admin", "trader"))
                 "ticket_status": status,
             }
         finally:
-            release_lock(conn, resource, user["username"])
+            for res in reversed(acquired):
+                release_lock(conn, res, holder)
             conn.commit()
 
 

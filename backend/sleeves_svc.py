@@ -1,6 +1,7 @@
 """策略纸面簿。"""
 from __future__ import annotations
 
+import secrets
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,6 +9,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
+from locks import acquire_lock_guarded, release_lock
 from models import SLEEVE_STATUSES
 from policies import assert_writable_role
 
@@ -116,11 +118,19 @@ def patch_sleeve(sid: int, body: SleevePatch, user=Depends(require_roles("admin"
 
 @router.post("/{sid}/freeze")
 def freeze_sleeve(sid: int, user=Depends(require_roles("admin"))):
+    # 冻结写口与委托写口互锁：同一 sleeve:{id} 互斥，败方只记争用
+    holder = f"{user['username']}#{secrets.token_hex(4)}"
+    resource = f"sleeve:{sid}"
     with connect() as conn:
-        row = conn.execute("SELECT * FROM sleeves WHERE id=?", (sid,)).fetchone()
-        if not row:
-            raise HTTPException(404, "策略簿不存在")
-        conn.execute("UPDATE sleeves SET status='frozen' WHERE id=?", (sid,))
-        audit(conn, user["username"], "freeze", "sleeve", sid, row["code"])
-        conn.commit()
-        return {"ok": True, "status": "frozen"}
+        acquire_lock_guarded(conn, resource, holder, "freeze_sleeve", user["username"])
+        try:
+            row = conn.execute("SELECT * FROM sleeves WHERE id=?", (sid,)).fetchone()
+            if not row:
+                raise HTTPException(404, "策略簿不存在")
+            conn.execute("UPDATE sleeves SET status='frozen' WHERE id=?", (sid,))
+            audit(conn, user["username"], "freeze", "sleeve", sid, row["code"])
+            conn.commit()
+            return {"ok": True, "status": "frozen"}
+        finally:
+            release_lock(conn, resource, holder)
+            conn.commit()

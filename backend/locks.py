@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth import current_user
-from db import connect
+from db import audit, connect
 
 router = APIRouter(prefix="/api/locks", tags=["locks"])
 
@@ -34,6 +34,17 @@ def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: in
 
 def release_lock(conn, resource: str, holder: str) -> None:
     conn.execute("DELETE FROM write_locks WHERE resource=? AND holder=?", (resource, holder))
+
+
+def acquire_lock_guarded(conn, resource: str, holder: str, reason: str, actor: str, ttl_sec: int = 120) -> None:
+    """互斥取锁：锁行立即落库跨连接可见；争用败方只记争用段审计后以 409 拒绝。"""
+    try:
+        acquire_lock(conn, resource, holder, reason, ttl_sec)
+    except HTTPException:
+        audit(conn, actor, "contention", "write_lock", resource, f"resource={resource} reason={reason}")
+        conn.commit()
+        raise
+    conn.commit()
 
 
 @router.get("")
